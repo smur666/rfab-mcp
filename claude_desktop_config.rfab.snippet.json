@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "rfab": {
+      "command": "C:\\workspace\\rfab-mcp\\.venv\\Scripts\\python.exe",
+      "args": ["-m", "rfab_mcp.server"],
+      "env": {
+        "RFAB_API_KEY": "rfab_your_key_here",
+        "PYTHONPATH": "C:\\workspace\\rfab-mcp\\src"
+      }
+    }
+  }
+}
