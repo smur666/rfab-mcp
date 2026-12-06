@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -18,6 +19,8 @@ from typing import Any, Optional
 
 from mcp.server import MCPServer
 
+from .blobcache import read_text as _read_blob_text
+from .blobcache import render as _render
 from .client import RfabClient, RfabError
 
 # ---------------------------------------------------------------------------
@@ -60,7 +63,15 @@ mcp = MCPServer(
         "Async jobs return an id - poll the matching status tool until done (image jobs expire after 2 hours). "
         "For model catalogs: get_image_models, get_img2img_models and list_i2v_models read a local cache that refreshes itself "
         "when missing or older than a week (update_*_models forces it); filter with query/tag/style/provider/limit - "
-        "never request the full unfiltered catalog."
+        "never request the full unfiltered catalog. "
+        "BIG RESULTS (normal, not an error): results are size-limited so they cannot flood your context. "
+        "(1) Huge base64 (segmentation masks, cut-outs, layers) is cached on disk and replaced with a pointer "
+        "{blob: 'blob:<id>', type, bytes, localPath}: to reuse the asset, pass that exact 'blob:<id>' string as the "
+        "image/mask argument of the next tool (inpaint mask_url/mask_base64, img2img, upscale_image, ...). Never "
+        "print or retype it. Only blob refs are expanded - local file paths are never read. "
+        "(2) Long text is cut with a '[truncated ... read_blob(...)]' marker: call read_blob(blob, offset) to page "
+        "through the rest. (3) A result over the size budget comes back as {truncated, outline, blob}: page it with "
+        "read_blob, or repeat the call with narrower filters / a smaller limit."
     ),
 )
 
@@ -70,18 +81,135 @@ def _client() -> RfabClient:
 
 
 def _ok(data: Any) -> str:
-    """Serialize tool results as readable JSON."""
-    return json.dumps(data, indent=2, default=str)
+    """Serialize tool results as readable JSON, bounded in size.
+
+    Huge base64 becomes a pointer, long text is excerpted, and any result over
+    RFAB_MAX_RESULT_CHARS is cached on disk and replaced by an outline, so one
+    call can never fill the LLM context (see blobcache.py).
+    """
+    return _render(data)
 
 
 def _err(e: Exception) -> str:
     if isinstance(e, RfabError):
-        return json.dumps(
-            {"success": False, "error": str(e), "status": e.status, "body": e.body},
-            indent=2,
-            default=str,
+        return _render({"success": False, "error": str(e), "status": e.status, "body": e.body})
+    return _render({"success": False, "error": str(e)})
+
+
+# ---------------------------------------------------------------------------
+# Input hardening: ids that go into URL paths, and local files that get uploaded
+# ---------------------------------------------------------------------------
+
+_SEG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:\-]{0,127}$")
+
+
+def _seg(value: Any) -> str:
+    """Validate an id before it is placed in a URL path.
+
+    httpx collapses ``..`` and honors ``?``/``#``/``/`` in a path, so a model-supplied
+    id such as ``../../account`` would otherwise call a different endpoint with the
+    user's API key (including DELETE). Real rfab ids are plain tokens/UUIDs.
+    """
+    v = str(value).strip()
+    if not _SEG_RE.match(v) or v in (".", ".."):
+        raise ValueError(
+            f"invalid id {str(value)[:60]!r}: ids may only contain letters, digits, '_', '-', '.' and ':'"
         )
-    return json.dumps({"success": False, "error": str(e)}, indent=2)
+    return v
+
+
+# Local files film_upload may send. Common containers only (webm/mkv can hold VP8/VP9/AV1
+# video; webp/png/jpg for pictures). Obscure formats (avi, wmv, ...) are intentionally absent.
+# Extend with RFAB_UPLOAD_EXTRA_EXT=".avi,.flac" and optionally confine uploads to folders
+# with RFAB_UPLOAD_DIRS (os.pathsep-separated).
+_UPLOAD_MAX_BYTES = 40 * 1024 * 1024
+_UPLOAD_EXT = {
+    # video
+    ".mp4", ".m4v", ".mov", ".webm", ".mkv",
+    # audio
+    ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac",
+    # pictures
+    ".png", ".jpg", ".jpeg", ".webp", ".gif",
+}
+_UPLOAD_EXT |= {
+    e.strip().lower() if e.strip().startswith(".") else "." + e.strip().lower()
+    for e in os.environ.get("RFAB_UPLOAD_EXTRA_EXT", "").split(",")
+    if e.strip()
+}
+
+
+def _looks_like(ext: str, h: bytes) -> Optional[bool]:
+    """True/False if the first bytes match/contradict the extension, None if unknown ext."""
+    if ext in (".mp4", ".m4v", ".mov", ".m4a"):
+        return h[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip")
+    if ext in (".webm", ".mkv"):
+        return h[:4] == b"\x1a\x45\xdf\xa3"
+    if ext == ".mp3":
+        return h[:3] == b"ID3" or (len(h) > 1 and h[0] == 0xFF and (h[1] & 0xE0) == 0xE0)
+    if ext == ".wav":
+        return h[:4] == b"RIFF" and h[8:12] == b"WAVE"
+    if ext == ".ogg":
+        return h[:4] == b"OggS"
+    if ext == ".flac":
+        return h[:4] == b"fLaC"
+    if ext == ".aac":
+        return len(h) > 1 and h[0] == 0xFF and (h[1] & 0xF0) == 0xF0
+    if ext == ".png":
+        return h[:8] == b"\x89PNG\r\n\x1a\n"
+    if ext in (".jpg", ".jpeg"):
+        return h[:3] == b"\xff\xd8\xff"
+    if ext == ".webp":
+        return h[:4] == b"RIFF" and h[8:12] == b"WEBP"
+    if ext == ".gif":
+        return h[:6] in (b"GIF87a", b"GIF89a")
+    return None  # extra extensions from RFAB_UPLOAD_EXTRA_EXT: no signature check
+
+
+def _check_upload(file_path: str) -> Path:
+    """Return the real path of a file that is safe to upload, or raise ValueError."""
+    p = Path(str(file_path).strip().strip('"')).expanduser()
+    try:
+        real = p.resolve(strict=True)  # follows symlinks: what we check is what we read
+    except (OSError, RuntimeError):
+        raise ValueError(f"file not found: {p}")
+    if not real.is_file():
+        raise ValueError(f"not a regular file: {p}")
+    for ext in {p.suffix.lower(), real.suffix.lower()}:  # a symlink must not launder a name
+        if ext not in _UPLOAD_EXT:
+            raise ValueError(
+                f"refusing to upload {real.name!r}: extension {ext or '(none)'!r} is not allowed. "
+                f"Allowed: {', '.join(sorted(_UPLOAD_EXT))}"
+            )
+    dirs = [d for d in os.environ.get("RFAB_UPLOAD_DIRS", "").split(os.pathsep) if d.strip()]
+    if dirs:
+        roots = [Path(d).expanduser().resolve() for d in dirs]
+        if not any(real == r or r in real.parents for r in roots):
+            raise ValueError(f"refusing to upload {real.name!r}: outside RFAB_UPLOAD_DIRS")
+    size = real.stat().st_size
+    if size > _UPLOAD_MAX_BYTES:
+        raise ValueError(f"file is {size / 1048576:.1f} MB; the limit is 40 MB")
+    if size == 0:
+        raise ValueError("file is empty")
+    with real.open("rb") as f:
+        head = f.read(16)
+    if _looks_like(real.suffix.lower(), head) is False:
+        raise ValueError(
+            f"{real.name!r} does not look like a real {real.suffix.lower()} file (content does not match its extension)"
+        )
+    return real
+
+
+@mcp.tool()
+def read_blob(blob: str, offset: int = 0, limit: int = 6000) -> str:
+    """Read part of a cached TEXT result that a tool truncated (marker 'read_blob(...)' or {truncated, blob}).
+
+    blob: the 'blob:<id>' string (or bare id) from the earlier result.
+    offset/limit: character window (limit max 8000). The reply gives next_offset until the end.
+    Media (base64) blobs are not readable here - pass their 'blob:<id>' to the tool that needs the image/mask."""
+    try:
+        return _ok(_read_blob_text(blob, offset, limit))
+    except Exception as e:
+        return _err(e)
 
 
 # ---------------------------------------------------------------------------
@@ -490,7 +618,7 @@ def image_job_status(job_id: str) -> str:
     """
     try:
         with _client() as c:
-            return _ok(c.get(f"/api/image-generation/job/{job_id}"))
+            return _ok(c.get(f"/api/image-generation/job/{_seg(job_id)}"))
     except Exception as e:
         return _err(e)
 
@@ -511,7 +639,10 @@ def img2img(
     character_reference_url: Optional[str] = None,
     recipe_id: Optional[str] = None,
 ) -> str:
-    """Image-to-image transformation. Provide either image_url or image_base64. strength is 0-1."""
+    """Image-to-image transformation. Provide either image_url or image_base64. strength is 0-1.
+
+    image_url / image_base64 / character_reference_url also accept a blob ref 'blob:<id>' taken from an
+    earlier result (e.g. a segmentation mask or cut-out)."""
     body: dict[str, Any] = {"prompt": prompt}
     for k, v in (("width", width), ("height", height), ("steps", steps),
                  ("guidanceScale", guidance_scale), ("negativePrompt", negative_prompt),
@@ -548,7 +679,11 @@ def inpaint(
     guidance_scale: Optional[float] = None,
     seed: Optional[int] = None,
 ) -> str:
-    """Inpaint masked regions of an image. Provide image + mask (URL or base64); white = regenerate."""
+    """Inpaint masked regions of an image. Provide image + mask (URL or base64); white = regenerate.
+
+    mask_url / mask_base64 / image_url / image_base64 also accept a blob ref 'blob:<id>' from an earlier
+    result - e.g. pass the blob ref a segment_* tool returned straight back here.
+    Typical flow: rfab_segment_box(...) -> rfab_inpaint(mask_url='blob:<id>', ...) without ever seeing the base64."""
     body: dict[str, Any] = {"prompt": prompt}
     for k, v in (("strength", strength), ("steps", steps),
                  ("guidanceScale", guidance_scale), ("seed", seed)):
@@ -707,7 +842,9 @@ def upscale_image(
     enhance_creativity: Optional[float] = None,
     enhance_prompt: Optional[str] = None,
 ) -> str:
-    """Upscale an image (scale 1-4, default 2). Returns imageUrl, scale, modelUsed, tokensUsed."""
+    """Upscale an image (scale 1-4, default 2). Returns imageUrl, scale, modelUsed, tokensUsed.
+
+    image_url / image_base64 also accept a blob ref 'blob:<id>' from an earlier result."""
     body: dict[str, Any] = {"scale": scale}
     for k, v in (("imageUrl", image_url), ("imageBase64", image_base64), ("enhance", enhance),
                  ("enhanceCreativity", enhance_creativity), ("enhancePrompt", enhance_prompt)):
@@ -861,7 +998,7 @@ def character_from_photo_job_status(job_id: str) -> str:
     """Poll a character-from-photo job until status is done (resultUrl) or failed."""
     try:
         with _client() as c:
-            return _ok(c.get(f"/api/character-from-photo/jobs/{job_id}"))
+            return _ok(c.get(f"/api/character-from-photo/jobs/{_seg(job_id)}"))
     except Exception as e:
         return _err(e)
 
@@ -904,7 +1041,7 @@ def vtuber_get(avatar_id: str) -> str:
     """Get a specific VTuber avatar by id."""
     try:
         with _client() as c:
-            return _ok(c.get(f"/api/vtuber-avatar/{avatar_id}"))
+            return _ok(c.get(f"/api/vtuber-avatar/{_seg(avatar_id)}"))
     except Exception as e:
         return _err(e)
 
@@ -917,7 +1054,7 @@ def vtuber_regenerate_expression(avatar_id: str, expression: Optional[str] = Non
         body["expression"] = expression
     try:
         with _client() as c:
-            return _ok(c.post_json(f"/api/vtuber-avatar/{avatar_id}/regenerate-expression", body))
+            return _ok(c.post_json(f"/api/vtuber-avatar/{_seg(avatar_id)}/regenerate-expression", body))
     except Exception as e:
         return _err(e)
 
@@ -927,7 +1064,7 @@ def vtuber_start_expressions(avatar_id: str) -> str:
     """Start expression generation for a VTuber avatar."""
     try:
         with _client() as c:
-            return _ok(c.post_json(f"/api/vtuber-avatar/{avatar_id}/start-expressions", {}))
+            return _ok(c.post_json(f"/api/vtuber-avatar/{_seg(avatar_id)}/start-expressions", {}))
     except Exception as e:
         return _err(e)
 
@@ -970,7 +1107,7 @@ def model3d_status(model_id: str) -> str:
     """Status + pipeline state + availableActions (next valid steps with costs)."""
     try:
         with _client() as c:
-            return _ok(c.get(f"/api/model-generation/{model_id}"))
+            return _ok(c.get(f"/api/model-generation/{_seg(model_id)}"))
     except Exception as e:
         return _err(e)
 
@@ -980,7 +1117,7 @@ def model3d_texture(model_id: str) -> str:
     """AI PBR texturing step."""
     try:
         with _client() as c:
-            return _ok(c.post_json(f"/api/model-generation/{model_id}/texture", {}))
+            return _ok(c.post_json(f"/api/model-generation/{_seg(model_id)}/texture", {}))
     except Exception as e:
         return _err(e)
 
@@ -990,7 +1127,7 @@ def model3d_rig(model_id: str) -> str:
     """Auto-rig (skeleton; humanoid/creature shapes)."""
     try:
         with _client() as c:
-            return _ok(c.post_json(f"/api/model-generation/{model_id}/rig", {}))
+            return _ok(c.post_json(f"/api/model-generation/{_seg(model_id)}/rig", {}))
     except Exception as e:
         return _err(e)
 
@@ -1000,7 +1137,7 @@ def model3d_animate(model_id: str, motion: str = "idle") -> str:
     """Retarget preset motions (idle, walk, run, jump, slash, …) onto the rigged model."""
     try:
         with _client() as c:
-            return _ok(c.post_json(f"/api/model-generation/{model_id}/animate", {"motion": motion}))
+            return _ok(c.post_json(f"/api/model-generation/{_seg(model_id)}/animate", {"motion": motion}))
     except Exception as e:
         return _err(e)
 
@@ -1010,7 +1147,7 @@ def model3d_stylize(model_id: str, style: str = "voxel") -> str:
     """Restyle mesh: lego, voxel, voronoi, minecraft, etc."""
     try:
         with _client() as c:
-            return _ok(c.post_json(f"/api/model-generation/{model_id}/stylize", {"style": style}))
+            return _ok(c.post_json(f"/api/model-generation/{_seg(model_id)}/stylize", {"style": style}))
     except Exception as e:
         return _err(e)
 
@@ -1020,7 +1157,7 @@ def model3d_convert(model_id: str, format: str = "gltf") -> str:
     """Convert to GLTF / USDZ / FBX / OBJ / STL / 3MF."""
     try:
         with _client() as c:
-            return _ok(c.post_json(f"/api/model-generation/{model_id}/convert", {"format": format}))
+            return _ok(c.post_json(f"/api/model-generation/{_seg(model_id)}/convert", {"format": format}))
     except Exception as e:
         return _err(e)
 
@@ -1040,7 +1177,7 @@ def model3d_share(model_id: str) -> str:
     """Publish a public share page for a 3D model."""
     try:
         with _client() as c:
-            return _ok(c.post_json(f"/api/model-generation/{model_id}/share", {}))
+            return _ok(c.post_json(f"/api/model-generation/{_seg(model_id)}/share", {}))
     except Exception as e:
         return _err(e)
 
@@ -1112,7 +1249,7 @@ def music_get_song(song_id: str) -> str:
     """Get a song by id."""
     try:
         with _client() as c:
-            return _ok(c.get(f"/api/music/songs/{song_id}"))
+            return _ok(c.get(f"/api/music/songs/{_seg(song_id)}"))
     except Exception as e:
         return _err(e)
 
@@ -1122,7 +1259,7 @@ def music_align_lyrics(song_id: str) -> str:
     """Word-timed lyric alignment for a song."""
     try:
         with _client() as c:
-            return _ok(c.post_json(f"/api/music/songs/{song_id}/align", {}))
+            return _ok(c.post_json(f"/api/music/songs/{_seg(song_id)}/align", {}))
     except Exception as e:
         return _err(e)
 
@@ -1133,7 +1270,10 @@ def music_align_lyrics(song_id: str) -> str:
 
 @mcp.tool()
 def segment_auto(image_url: str) -> str:
-    """SAM2 auto-segmentation of an image."""
+    """SAM2 auto-segmentation of an image.
+
+    The mask comes back as a compact blob pointer {blob, localPath, ...} (huge base64 is cached to
+    disk, not returned). Reuse it by passing 'blob:<id>' to e.g. rfab_inpaint mask_url."""
     try:
         with _client() as c:
             return _ok(c.post_json("/api/image-generation/segment", {"imageUrl": image_url}))
@@ -1143,7 +1283,7 @@ def segment_auto(image_url: str) -> str:
 
 @mcp.tool()
 def segment_subject(image_url: str) -> str:
-    """BiRefNet main subject isolation."""
+    """BiRefNet main subject isolation. Mask is returned as a blob pointer (see segment_box)."""
     try:
         with _client() as c:
             return _ok(c.post_json("/api/image-generation/segment-subject", {"imageUrl": image_url}))
@@ -1153,7 +1293,9 @@ def segment_subject(image_url: str) -> str:
 
 @mcp.tool()
 def segment_text(image_url: str, text: str, negative_prompt: Optional[str] = None) -> str:
-    """Text-prompted segmentation (e.g. text='the red helmet'). Sent as `prompt`."""
+    """Text-prompted segmentation (e.g. text='the red helmet'). Sent as `prompt`.
+
+    Mask is returned as a blob pointer {blob, localPath, ...} - pass 'blob:<id>' to rfab_inpaint etc."""
     body: dict[str, Any] = {"imageUrl": image_url, "prompt": text}
     if negative_prompt:
         body["negativePrompt"] = negative_prompt
@@ -1172,7 +1314,11 @@ def segment_box(
     x2: float,
     y2: float,
 ) -> str:
-    """SAM2 bounding-box segmentation. Coordinates are pixel or normalized depending on API norms."""
+    """SAM2 bounding-box segmentation. Coordinates are pixel or normalized depending on API norms.
+
+    The mask is returned as a compact blob pointer {blob, type, bytes, localPath} - the huge
+    base64 is cached to disk and never enters context. Reuse it by passing the 'blob:<id>' ref
+    to rfab_inpaint mask_url / mask_base64, rfab_img2img, etc., in the very next call."""
     try:
         with _client() as c:
             return _ok(
@@ -1191,7 +1337,7 @@ def segment_points(
     foreground_points: list[list[float]],
     background_points: Optional[list[list[float]]] = None,
 ) -> str:
-    """SAM2 point-prompted segmentation. Points are [x, y] pairs."""
+    """SAM2 point-prompted segmentation. Points are [x, y] pairs. Mask is a blob pointer (see segment_box)."""
     body: dict[str, Any] = {"imageUrl": image_url, "foregroundPoints": foreground_points}
     if background_points:
         body["backgroundPoints"] = background_points
@@ -1239,7 +1385,9 @@ def parse_face(image_url: str) -> str:
 
 @mcp.tool()
 def isolate_figure(image_url: str) -> str:
-    """Background removal → transparent PNG cut-out (imageUrl) plus maskUrl. Use for game sprites / characters."""
+    """Background removal → transparent PNG cut-out (imageUrl) plus maskUrl. Use for game sprites / characters.
+
+    If maskUrl arrives as a huge base64 it is returned as a blob pointer; pass 'blob:<id>' where a mask is needed."""
     try:
         with _client() as c:
             return _ok(c.post_json("/api/image-generation/isolate-figure", {"imageUrl": image_url}))
@@ -1249,7 +1397,7 @@ def isolate_figure(image_url: str) -> str:
 
 @mcp.tool()
 def seethrough_decompose(image_url: str) -> str:
-    """Anime layer decomposition (see-through / multi-layer breakdown)."""
+    """Anime layer decomposition (see-through / multi-layer breakdown). Large layers come back as blob pointers."""
     try:
         with _client() as c:
             return _ok(
@@ -1288,7 +1436,7 @@ def phone_call_status(call_id: str) -> str:
     """Poll call status; after completion returns transcript, summary, actionItems, tokens billed."""
     try:
         with _client() as c:
-            return _ok(c.get(f"/api/phone-calls/{call_id}"))
+            return _ok(c.get(f"/api/phone-calls/{_seg(call_id)}"))
     except Exception as e:
         return _err(e)
 
@@ -1363,7 +1511,7 @@ def generation_job_status(job_id: str) -> str:
     """Poll a generic generation job by id. For image / video / upscale / music jobs prefer image_job_status."""
     try:
         with _client() as c:
-            return _ok(c.get(f"/api/generation-jobs/{job_id}"))
+            return _ok(c.get(f"/api/generation-jobs/{_seg(job_id)}"))
     except Exception as e:
         return _err(e)
 
@@ -1411,7 +1559,7 @@ def consistency_job_status(job_id: str) -> str:
     """Poll a consistency job until status is completed (result) or failed."""
     try:
         with _client() as c:
-            return _ok(c.get(f"/api/consistency/jobs/{job_id}"))
+            return _ok(c.get(f"/api/consistency/jobs/{_seg(job_id)}"))
     except Exception as e:
         return _err(e)
 
@@ -1497,9 +1645,10 @@ def read_page(url: str, max_chars: Optional[int] = None) -> str:
 
 @mcp.tool()
 def film_upload(file_path: str) -> str:
-    """Upload a local mp4/mov clip or mp3/wav sound (max 40 MB). Returns `url` for generate_video video_urls / audio_urls."""
+    """Upload a local clip, sound or picture (max 40 MB): mp4/m4v/mov/webm/mkv video, mp3/wav/m4a/ogg/flac/aac audio,
+    png/jpg/webp/gif pictures. Other file types are refused. Returns `url` for generate_video video_urls / audio_urls."""
     try:
-        p = Path(file_path)
+        p = _check_upload(file_path)
         with _client() as c, p.open("rb") as f:
             return _ok(c.post_multipart("/api/film/upload", files={"file": (p.name, f)}))
     except Exception as e:
@@ -1578,7 +1727,7 @@ def character_lab_update(lab_id: str, character: Optional[dict[str, Any]] = None
             body[k] = v
     try:
         with _client() as c:
-            return _ok(c.patch_json(f"/api/character-lab/labs/{lab_id}", body))
+            return _ok(c.patch_json(f"/api/character-lab/labs/{_seg(lab_id)}", body))
     except Exception as e:
         return _err(e)
 
@@ -1588,7 +1737,7 @@ def character_lab_estimate(lab_id: str, options: Optional[dict[str, Any]] = None
     """Estimate pictures / tokens / usd for a run (same optional picks as character_lab_run)."""
     try:
         with _client() as c:
-            return _ok(c.post_json(f"/api/character-lab/labs/{lab_id}/estimate", options or {}))
+            return _ok(c.post_json(f"/api/character-lab/labs/{_seg(lab_id)}/estimate", options or {}))
     except Exception as e:
         return _err(e)
 
@@ -1600,7 +1749,7 @@ def character_lab_run(lab_id: str, options: Optional[dict[str, Any]] = None) -> 
     """
     try:
         with _client() as c:
-            return _ok(c.post_json(f"/api/character-lab/labs/{lab_id}/run", options or {}))
+            return _ok(c.post_json(f"/api/character-lab/labs/{_seg(lab_id)}/run", options or {}))
     except Exception as e:
         return _err(e)
 
@@ -1610,7 +1759,7 @@ def character_lab_view(lab_id: str) -> str:
     """Lab progress, cells, ranking, best and recipe. lab.recipe.text is the model + prompt to reuse."""
     try:
         with _client() as c:
-            return _ok(c.get(f"/api/character-lab/view/{lab_id}"))
+            return _ok(c.get(f"/api/character-lab/view/{_seg(lab_id)}"))
     except Exception as e:
         return _err(e)
 
@@ -1620,7 +1769,7 @@ def character_lab_vote(lab_id: str, cell_id: str, value: int) -> str:
     """Vote on a result cell: 1 good, -1 bad, 0 clear."""
     try:
         with _client() as c:
-            return _ok(c.post_json(f"/api/character-lab/labs/{lab_id}/vote", {"cellId": cell_id, "value": value}))
+            return _ok(c.post_json(f"/api/character-lab/labs/{_seg(lab_id)}/vote", {"cellId": cell_id, "value": value}))
     except Exception as e:
         return _err(e)
 
@@ -1663,7 +1812,7 @@ def download_job_status(job_id: str) -> str:
     """Poll a download job: status, percent, title, error, files (name, bytes, downloadUrl)."""
     try:
         with _client() as c:
-            return _ok(c.get(f"/api/downloader/jobs/{job_id}"))
+            return _ok(c.get(f"/api/downloader/jobs/{_seg(job_id)}"))
     except Exception as e:
         return _err(e)
 
@@ -1683,7 +1832,7 @@ def download_job_delete(job_id: str) -> str:
     """Cancel a download job and delete its files."""
     try:
         with _client() as c:
-            return _ok(c.delete(f"/api/downloader/jobs/{job_id}"))
+            return _ok(c.delete(f"/api/downloader/jobs/{_seg(job_id)}"))
     except Exception as e:
         return _err(e)
 
@@ -1721,7 +1870,7 @@ def video_editor_transcript(transcript_id: str, from_: Optional[float] = None,
     params = {k: v for k, v in (("from", from_), ("to", to), ("words", words)) if v is not None}
     try:
         with _client() as c:
-            return _ok(c.get(f"/api/video-editor/transcripts/{transcript_id}", params=params or None))
+            return _ok(c.get(f"/api/video-editor/transcripts/{_seg(transcript_id)}", params=params or None))
     except Exception as e:
         return _err(e)
 
@@ -1764,7 +1913,7 @@ def video_editor_assemble_status(job_id: str) -> str:
     """Poll a rendered edit: stage, percent, finalUrl, duration, etaSeconds, error."""
     try:
         with _client() as c:
-            return _ok(c.get(f"/api/video-editor/assemble-status/{job_id}"))
+            return _ok(c.get(f"/api/video-editor/assemble-status/{_seg(job_id)}"))
     except Exception as e:
         return _err(e)
 
@@ -2164,13 +2313,13 @@ def comic_job(kind: str, body: dict[str, Any], client_key: Optional[str] = None)
 @mcp.tool()
 def comic_job_status(job_id: str) -> str:
     """Poll a consistency job: status processing | completed | failed, progress, result, error. Jobs live 2 hours."""
-    return _get(f"/api/consistency/jobs/{job_id}")
+    return _get(f"/api/consistency/jobs/{_seg(job_id)}")
 
 
 @mcp.tool()
 def comic_job_stop(job_id: str) -> str:
     """Stop a consistency job after its current step."""
-    return _post(f"/api/consistency/jobs/{job_id}/stop", {})
+    return _post(f"/api/consistency/jobs/{_seg(job_id)}/stop", {})
 
 
 @mcp.tool()
@@ -2185,7 +2334,7 @@ def comic_directions(comic_id: str, pick: Optional[int] = None, feedback: Option
     """When a comic is at step 'directions'. With no pick/own/skip it lists options[{title, pitch, beats, ending}].
     Otherwise choose: pick (0-2, optional feedback), own (your direction text), or skip=true.
     """
-    path = f"/api/consistency/comics/{comic_id}/directions"
+    path = f"/api/consistency/comics/{_seg(comic_id)}/directions"
     if pick is None and own is None and not skip:
         return _get(path)
     body: dict[str, Any] = {"skip": True} if skip else ({"own": own} if own else _put({"pick": pick}, feedback=feedback))
@@ -2198,7 +2347,7 @@ def comic_choices(comic_id: str, page_id: Optional[str] = None, image_url: Optio
     """Take choices. With only comic_id lists choices[{pageId, label, imageUrl, takes[]}]. With page_id + image_url picks that take;
     with page_id + again=true draws more takes (count).
     """
-    base = f"/api/consistency/comics/{comic_id}/choices"
+    base = f"/api/consistency/comics/{_seg(comic_id)}/choices"
     if not page_id:
         return _get(base)
     if again:
@@ -2209,7 +2358,7 @@ def comic_choices(comic_id: str, page_id: Optional[str] = None, image_url: Optio
 @mcp.tool()
 def comic_resume(comic_id: str) -> str:
     """Resume a stopped or waiting comic."""
-    return _post(f"/api/consistency/comics/{comic_id}/resume", {})
+    return _post(f"/api/consistency/comics/{_seg(comic_id)}/resume", {})
 
 
 @mcp.tool()

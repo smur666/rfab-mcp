@@ -7,6 +7,8 @@ from typing import Any, Optional
 
 import httpx
 
+from .blobcache import expand_body as _expand_body
+
 BASE_URL = os.environ.get("RFAB_BASE_URL", "https://api.rfab.ai").rstrip("/")
 DEFAULT_TIMEOUT = float(os.environ.get("RFAB_TIMEOUT", "120"))
 
@@ -63,7 +65,9 @@ class RfabClient:
         return self._handle(r)
 
     def post_json(self, path: str, body: Optional[dict] = None) -> Any:
-        r = self._client.post(path, json=body or {})
+        # Expands "blob:<id>" refs / local file paths back into the full
+        # payloads before sending (see blobcache.py).
+        r = self._client.post(path, json=_expand_body(body or {}))
         return self._handle(r)
 
     def post_multipart(
@@ -72,7 +76,7 @@ class RfabClient:
         data: Optional[dict] = None,
         files: Optional[dict] = None,
     ) -> Any:
-        r = self._client.post(path, data=data, files=files)
+        r = self._client.post(path, data=_expand_body(data) if data else None, files=files)
         return self._handle(r)
 
     def delete(self, path: str) -> Any:
@@ -80,5 +84,5 @@ class RfabClient:
         return self._handle(r)
 
     def patch_json(self, path: str, body: Optional[dict] = None) -> Any:
-        r = self._client.patch(path, json=body or {})
+        r = self._client.patch(path, json=_expand_body(body or {}))
         return self._handle(r)

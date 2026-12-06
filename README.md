@@ -160,6 +160,8 @@ Check `llama-server --help` for your build; recent builds use `--mcp-servers-con
 - **Async jobs** — image, video, upscale and music jobs are polled with `image_job_status` (`GET /api/image-generation/job/:jobId`, jobs expire after 2 hours); other families have their own `*_status` tool.
 - **Server instructions** carry rfab's agent guidance (when to make real art instead of placeholders, headers/buttons/loading animations, one style paragraph per project, `quality` left out).
 - **Model catalog caches** — the catalogs are far too big to put in a model's context, so they are cached under `cache/` and filtered locally: `image_models.json` (also holds text-to-video entries, category `Video`), `img2img_models.json` and `i2v_models.json`. `get_image_models`, `get_img2img_models` and `list_i2v_models` filter the local file and refresh it automatically when it is missing or older than a week (falling back to the old file if the refresh fails; `refresh=true` forces it). The `update_*_models` tools refresh on demand. Cache contents are git-ignored and rebuilt on first use.
+- **Big results never reach the model's context** — a single base64 mask or long page can be 50-150k tokens, enough to fill a local model's KV cache in one call. Every result goes through `blobcache.render`: huge base64 becomes a pointer like `{"blob": "blob:3fa2b1c0d9e8f7a6", "type": "image/png", "localPath": ...}`; long text keeps its first few thousand characters plus a marker (read the rest with the `read_blob` tool); and anything still over `RFAB_MAX_RESULT_CHARS` is cached and replaced by an outline. To reuse a cached image/mask, pass its `blob:<id>` string as the next tool's image/mask argument and the server swaps the real data in before the request. Only `blob:<id>` refs are expanded; local file paths in arguments are never read (prevents prompt-injected file exfiltration). Blobs live in `cache/blobs` (git-ignored) and are pruned after a week.
+- **Input hardening** — ids that go into API URL paths (`job_id`, `lab_id`, ...) are validated (`[A-Za-z0-9_.:-]`, max 128, no `.`/`..`), because HTTP clients collapse `..` and a prompt-injected id like `../../account` would otherwise call another endpoint with your key. `film_upload` only sends common media: mp4/m4v/mov/webm/mkv video, mp3/wav/m4a/ogg/flac/aac audio and png/jpg/webp/gif pictures, up to 40 MB, with the file's first bytes checked against its extension and symlinks resolved first; `.env`, keys, scripts and unusual containers (avi, wmv) are refused.
 - **Style shortcuts** — prefer `style: "pixel-art" | "photorealistic" | "anime" | "fast" | "premium"` over memorizing model IDs.
 - **Comics** — the `/api/consistency` flow is wrapped: engine -> character sheet -> shot list -> draw each panel -> lettering -> pages -> zip. 18+ work needs `nsfw` sent explicitly. `/pages` has no right-to-left field, so order panels yourself for manga. Film and comic-to-video remain thin entry points.
 
@@ -174,6 +176,14 @@ Check `llama-server --help` for your build; recent builds use `--mcp-servers-con
 | `RFAB_TIMEOUT` | `120` | HTTP timeout seconds |
 | `RFAB_CACHE_DIR` | `<project>/cache` | Where the model catalog caches live |
 | `RFAB_CACHE_MAX_AGE_DAYS` | `7` | Cached catalogs older than this are re-fetched automatically |
+| `RFAB_MAX_RESULT_CHARS` | `24000` | Hard cap on any tool result (about 6-8k tokens); bigger results are cached and replaced by an outline |
+| `RFAB_BLOB_MAX_INLINE` | `1500` | `data:` URLs longer than this are moved to disk and replaced by a `blob:<id>` pointer |
+| `RFAB_BLOB_MAX_RAW_B64` | `4000` | Same, for raw base64 strings without a `data:` prefix |
+| `RFAB_BLOB_MAX_TEXT` / `RFAB_BLOB_TEXT_HEAD` | `8000` / `3000` | Longer text is cut to this many leading characters; the rest is read with `read_blob` |
+| `RFAB_BLOB_DIR` | `<project>/cache/blobs` | Where cached blobs live |
+| `RFAB_BLOB_TTL_DAYS` / `RFAB_BLOB_MAX_TOTAL_MB` | `7` / `1024` | Old blobs are pruned by age, then oldest-first past the size cap |
+| `RFAB_UPLOAD_EXTRA_EXT` | *(empty)* | Extra file extensions `film_upload` may send, e.g. `.avi,.wmv` (no content check) |
+| `RFAB_UPLOAD_DIRS` | *(unset)* | If set (`;` on Windows, `:` elsewhere), `film_upload` only reads files inside these folders |
 
 ---
 
@@ -181,7 +191,9 @@ Check `llama-server --help` for your build; recent builds use `--mcp-servers-con
 
 ```
 src/rfab_mcp/server.py   MCP tools (one @mcp.tool() per rfab endpoint) and the catalog cache
-src/rfab_mcp/client.py   thin httpx client (X-API-Key auth, error handling)
+src/rfab_mcp/client.py   thin httpx client (X-API-Key auth, error handling, blob-ref expansion)
+src/rfab_mcp/blobcache.py  size budget, blob cache and read_blob paging
+tests/                   `python -m unittest discover -s tests -v`
 run_server.py            launcher that works without `pip install -e .`
 cache/                   local model catalogs (contents git-ignored)
 mcp.example.json         template config for mcpServers-style hosts
