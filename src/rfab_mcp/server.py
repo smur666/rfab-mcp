@@ -21,6 +21,7 @@ from mcp.server import MCPServer
 
 from .blobcache import read_text as _read_blob_text
 from .blobcache import render as _render
+from .savemedia import save as _save_media
 from .client import RfabClient, RfabError
 
 # ---------------------------------------------------------------------------
@@ -71,7 +72,8 @@ mcp = MCPServer(
         "print or retype it. Only blob refs are expanded - local file paths are never read. "
         "(2) Long text is cut with a '[truncated ... read_blob(...)]' marker: call read_blob(blob, offset) to page "
         "through the rest. (3) A result over the size budget comes back as {truncated, outline, blob}: page it with "
-        "read_blob, or repeat the call with narrower filters / a smaller limit."
+        "read_blob, or repeat the call with narrower filters / a smaller limit. "
+        "SAVING FILES: generation tools return URLs only. To get a local file call save_media(url or blob ref, filename?, subdir?); it writes inside the configured output folder and returns the path."
     ),
 )
 
@@ -197,6 +199,23 @@ def _check_upload(file_path: str) -> Path:
             f"{real.name!r} does not look like a real {real.suffix.lower()} file (content does not match its extension)"
         )
     return real
+
+
+@mcp.tool()
+def save_media(source: str, filename: Optional[str] = None, subdir: Optional[str] = None,
+               overwrite: bool = False) -> str:
+    """Save a generated image/video/audio to disk. Tools only return URLs; call this to get a local file.
+
+    source:    an https result URL (rfab's media host) or a 'blob:<id>' ref from a tool result.
+    filename:  optional plain name WITHOUT folders or extension (the extension is set from the real file type:
+               png/jpg/webp/gif, mp4/mov/webm, mp3/wav). Default: derived from the URL.
+    subdir:    optional sub-folder (letters/digits/-/_/., up to 4 levels deep) inside the configured output folder.
+    overwrite: replace an existing file of that name; default false (a '-1', '-2' suffix is added instead).
+    Files can only be written inside RFAB_OUTPUT_DIR (the user configures it); the reply gives the final path."""
+    try:
+        return _ok(_save_media(source, filename, subdir, overwrite))
+    except Exception as e:
+        return _err(e)
 
 
 @mcp.tool()

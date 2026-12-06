@@ -396,6 +396,22 @@ def read_text(blob: str, offset: int = 0, limit: int = 6000) -> dict[str, Any]:
     }
 
 
+def load_media(blob: str) -> bytes:
+    """Decoded bytes of a cached *media* blob (data URL or raw base64)."""
+    bid = _normalize_id(blob)
+    s = _load_original(bid)
+    raw: Optional[bytes] = None
+    if s.startswith("data:"):
+        comma = s.find(",", 0, 300)
+        if comma > 0 and ";base64" in s[5:comma].lower():
+            raw = _decode_b64(s[comma + 1:])
+    elif _looks_raw_b64(s):
+        raw = _decode_b64(s)
+    if not raw:
+        raise ValueError(f"blob:{bid} is not a base64 media blob")
+    return raw
+
+
 # ---------------------------------------------------------------------------
 # expand: request arguments -> original payloads
 # ---------------------------------------------------------------------------
