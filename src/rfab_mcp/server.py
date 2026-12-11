@@ -120,6 +120,16 @@ def _seg(value: Any) -> str:
     return v
 
 
+def _tier_reason(value: Optional[str]) -> Optional[str]:
+    """Validate the justification rfab requires for above-default quality/resolution tiers."""
+    if value is None:
+        return None
+    v = " ".join(str(value).split())
+    if len(v) < 15:
+        raise ValueError("tier_reason must be at least 15 characters explaining why the higher tier is needed")
+    return v[:500]
+
+
 # Local files film_upload may send. Common containers only (webm/mkv can hold VP8/VP9/AV1
 # video; webp/png/jpg for pictures). Obscure formats (avi, wmv, ...) are intentionally absent.
 # Extend with RFAB_UPLOAD_EXTRA_EXT=".avi,.flac" and optionally confine uploads to folders
@@ -583,12 +593,15 @@ def generate_image(
     resolution: Optional[str] = None,
     callback_url: Optional[str] = None,
     quality: Optional[str] = None,
+    tier_reason: Optional[str] = None,
 ) -> str:
     """Text-to-image. Default model is openai:gpt-image-2 (pass model_id=None + style to auto-pick instead).
 
     async_job=true (default) returns {jobId, status, estimatedSeconds, etaAt}: poll image_job_status until
     completed; image URLs are permanent. async_job=false returns images/imageUrl directly.
     Leave `quality` out: the default tier looks the same at normal size; change model or prompt for a better picture.
+    If you do ask for a higher tier (quality above default, or resolution 2k/4k) the API refuses with
+    TIER_NEEDS_REASON unless tier_reason (15+ chars, say why that tier is needed) is also given.
     Style shortcuts: pixel-art, game-assets, retro, 8bit, 16bit, anime, anime-nsfw, photorealistic, realistic,
     artistic, fantasy, cartoon, instruction-following, precise, text-rendering, premium, fast, budget, furry,
     character-consistency. Use pixel-art / game-assets for sprites; alpha_region=true for HUD frames with a
@@ -623,6 +636,9 @@ def generate_image(
     if quality:
         body["quality"] = quality
     try:
+        reason = _tier_reason(tier_reason)
+        if reason:
+            body["tierReason"] = reason
         with _client() as c:
             return _ok(c.post_json("/api/image-generation/generate", body))
     except Exception as e:
@@ -828,6 +844,7 @@ def generate_video(
     audio_urls: Optional[list[str]] = None,
     audio: Optional[bool] = None,
     nsfw: Optional[bool] = None,
+    tier_reason: Optional[str] = None,
 ) -> str:
     """Image-to-video, or video from reference clips and sounds. ALWAYS an async job: returns
     {jobId, status, estimatedSeconds, etaAt}; poll image_job_status until result.videoUrl appears.
@@ -837,6 +854,8 @@ def generate_video(
     in the prompt as @Video1, @Audio1, @Image1 - no picture needed. resolution defaults to 480p.
     Describe ONLY what moves, and write "camera locked" when the camera should stay still.
     See list_i2v_models for per-model durations, resolutions, supportedAspectRatios, referenceMedia, maxReferenceImages.
+    Some choices (Seedance 2.5 on a clip of 15 s or less, a resolution above the model's lowest) are refused with
+    TIER_NEEDS_REASON unless tier_reason (15+ chars, say why) is given.
     """
     body: dict[str, Any] = {"prompt": prompt}
     for k, v in (("imageUrl", image_url), ("videoModelId", video_model_id), ("duration", duration),
@@ -846,6 +865,9 @@ def generate_video(
         if v is not None:
             body[k] = v
     try:
+        reason = _tier_reason(tier_reason)
+        if reason:
+            body["tierReason"] = reason
         with _client() as c:
             return _ok(c.post_json("/api/image-generation/generate-video", body))
     except Exception as e:
@@ -1613,6 +1635,36 @@ def sound_effect(text: str, seconds: Optional[float] = None, loop: bool = False,
     try:
         with _client() as c:
             return _ok(c.post_json("/api/tools/sound-effect", body))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def token_balance() -> str:
+    """Show the RFab token balance the API key spends from (GET /api/tokens/balance; 50,000 tokens = $1)."""
+    try:
+        with _client() as c:
+            return _ok(c.get("/api/tokens/balance"))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def describe_image(image_url: str, question: Optional[str] = None) -> str:
+    """Describe a picture, or answer a question about it (POST /api/tools/describe-image; billed at the vision
+    model's usage). image_url must be a public http(s) link to a JPG, PNG, WebP or GIF (max 20 MB): use a result URL, or
+    upload a local picture with film_upload first. Omit `question` for a full description."""
+    try:
+        u = (image_url or "").strip()
+        if not u.lower().startswith(("http://", "https://")):
+            raise ValueError(
+                "image_url must be a public http(s) link; for a local picture call film_upload first and pass its url"
+            )
+        body: dict[str, Any] = {"imageUrl": u}
+        if question:
+            body["question"] = question
+        with _client() as c:
+            return _ok(c.post_json("/api/tools/describe-image", body))
     except Exception as e:
         return _err(e)
 
