@@ -20,12 +20,45 @@ class RfabError(Exception):
         self.body = body
 
 
+def _usable_key(value: Optional[str]) -> str:
+    """The trimmed key, or "" when it is missing, the sample key, or a variable
+    reference the host did not expand (${RFAB_API_KEY}, %RFAB_API_KEY%, ...)."""
+    v = (value or "").strip()
+    return "" if v == "rfab_your_key_here" or v.startswith(("$", "%")) else v
+
+
+def resolve_api_key() -> str:
+    """RFAB_API_KEY from the process environment, else from the variables saved in
+    Windows (user, then system). Some MCP hosts, such as Claude Desktop, start
+    servers without the user's own variables, so the saved ones are read directly."""
+    key = _usable_key(os.environ.get("RFAB_API_KEY"))
+    if key:
+        return key
+    try:
+        import winreg
+    except ImportError:  # not Windows
+        return ""
+    for root, path in (
+        (winreg.HKEY_CURRENT_USER, "Environment"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+    ):
+        try:
+            with winreg.OpenKey(root, path) as k:
+                key = _usable_key(str(winreg.QueryValueEx(k, "RFAB_API_KEY")[0]))
+        except OSError:  # not set there
+            continue
+        if key:
+            return key
+    return ""
+
+
 class RfabClient:
     def __init__(self, api_key: Optional[str] = None, base_url: str = BASE_URL):
-        self.api_key = api_key or os.environ.get("RFAB_API_KEY")
+        self.api_key = api_key or resolve_api_key()
         if not self.api_key:
             raise RfabError(
-                "RFAB_API_KEY is not set. Export it or pass api_key=..."
+                "RFAB_API_KEY is not set (or is still a placeholder). Set it in the "
+                "environment, as a Windows user variable, or pass api_key=..."
             )
         self.base_url = base_url.rstrip("/")
         self._client = httpx.Client(

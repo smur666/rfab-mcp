@@ -86,7 +86,15 @@ $env:RFAB_API_KEY = "rfab_your_key_here"
 export RFAB_API_KEY=rfab_your_key_here
 ```
 
-For agents, the key goes in the agent's MCP config (see below). **Never commit a real key.** `mcp.json`, `.env`, and `*.local.json` are git-ignored; `.env.example`, `mcp.example.json` and `claude_desktop_config.rfab.snippet.json` are tracked templates that must only ever contain the placeholder.
+On Windows you can save it once for your account instead, and leave `RFAB_API_KEY` out of every MCP config:
+
+```powershell
+[Environment]::SetEnvironmentVariable("RFAB_API_KEY", "rfab_your_key_here", "User")
+```
+
+The server reads that saved variable itself, so it also works in hosts that don't pass your environment on (Claude Desktop). A real key in the config's `env` block still wins.
+
+Otherwise, for agents, the key goes in the agent's MCP config (see below). **Never commit a real key.** `mcp.json`, `.env`, and `*.local.json` are git-ignored; `.env.example`, `mcp.example.json` and `claude_desktop_config.rfab.snippet.json` are tracked templates that must only ever contain the placeholder.
 
 ### 3. Smoke test
 
@@ -176,7 +184,7 @@ Check `llama-server --help` for your build; recent builds use `--mcp-servers-con
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `RFAB_API_KEY` | *(required)* | API key |
+| `RFAB_API_KEY` | *(required)* | API key; on Windows, falls back to the saved user / system variable |
 | `RFAB_BASE_URL` | `https://api.rfab.ai` | Override base URL |
 | `RFAB_TIMEOUT` | `120` | HTTP timeout seconds |
 | `RFAB_CACHE_DIR` | `<project>/cache` | Where the model catalog caches live |

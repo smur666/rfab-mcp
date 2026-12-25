@@ -22,7 +22,7 @@ from mcp.server import MCPServer
 from .blobcache import read_text as _read_blob_text
 from .blobcache import render as _render
 from .savemedia import save as _save_media
-from .client import RfabClient, RfabError
+from .client import RfabClient, RfabError, resolve_api_key
 
 # ---------------------------------------------------------------------------
 # Server
@@ -2445,7 +2445,7 @@ def comic_queue(comics: list[dict[str, Any]], settings: Optional[dict[str, Any]]
 def main() -> None:
     # Log to stderr only — stdout is the MCP transport
     print("rfab-mcp starting (stdio)…", file=sys.stderr)
-    if not os.environ.get("RFAB_API_KEY"):
+    if not resolve_api_key():
         print(
             "WARNING: RFAB_API_KEY is not set. Tools will fail until it is provided.",
             file=sys.stderr,
